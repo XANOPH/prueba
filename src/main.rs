@@ -3,6 +3,7 @@
 
 mod app;
 mod gpu;
+mod limpieza;
 mod metrics;
 mod modo_juego;
 

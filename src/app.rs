@@ -6,6 +6,7 @@ use std::thread;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle, Vec2};
 
+use crate::limpieza::{self, Categoria, Resultado};
 use crate::metrics::{self, Compartido, Snapshot};
 use crate::modo_juego::{self, Plan, Restaurar};
 
@@ -29,6 +30,14 @@ enum EstadoJuego {
     Activo(Restaurar),
 }
 
+enum EstadoDisco {
+    Inactivo,
+    Analizando(Receiver<Vec<Categoria>>),
+    Lista(Vec<Categoria>),
+    Limpiando(Receiver<Resultado>),
+    Hecho(Resultado),
+}
+
 pub struct App {
     datos: Compartido,
     hist_cpu: VecDeque<f32>,
@@ -36,6 +45,10 @@ pub struct App {
     hist_gpu: VecDeque<f32>,
     ultima_muestra: u64,
     juego: EstadoJuego,
+    disco: EstadoDisco,
+    ram_rx: Option<Receiver<u64>>,
+    ram_liberada: Option<u64>,
+    admin: bool,
 }
 
 impl App {
@@ -66,6 +79,10 @@ impl App {
             hist_gpu: VecDeque::new(),
             ultima_muestra: 0,
             juego: EstadoJuego::Inactivo,
+            disco: EstadoDisco::Inactivo,
+            ram_rx: None,
+            ram_liberada: None,
+            admin: limpieza::es_admin(),
         }
     }
 
@@ -92,6 +109,175 @@ impl App {
         };
         if let Some(n) = nuevo {
             self.juego = n;
+        }
+
+        let nuevo = match &self.disco {
+            EstadoDisco::Analizando(rx) => rx.try_recv().ok().map(EstadoDisco::Lista),
+            EstadoDisco::Limpiando(rx) => rx.try_recv().ok().map(EstadoDisco::Hecho),
+            _ => None,
+        };
+        if let Some(n) = nuevo {
+            self.disco = n;
+        }
+
+        if let Some(rx) = &self.ram_rx {
+            if let Ok(b) = rx.try_recv() {
+                self.ram_liberada = Some(b);
+                self.ram_rx = None;
+            }
+        }
+    }
+
+    fn panel_limpieza(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut siguiente: Option<EstadoDisco> = None;
+
+        caja(ui, |ui| {
+            titulo(ui, "Limpieza");
+            ui.add_space(6.0);
+
+            // --- RAM ---
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Memoria RAM").strong());
+                ui.label(
+                    RichText::new("Pide a los programas que devuelvan la memoria que no usan. No cierra nada.")
+                        .color(TEXTO_SUAVE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.ram_rx.is_some() {
+                        ui.spinner();
+                    } else if ui.button("Liberar RAM").clicked() {
+                        let (tx, rx) = channel();
+                        let c = ctx.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(limpieza::liberar_ram());
+                            c.request_repaint();
+                        });
+                        self.ram_rx = Some(rx);
+                        self.ram_liberada = None;
+                    }
+                    if let Some(b) = self.ram_liberada {
+                        ui.label(RichText::new(format!("Liberados {}", mb(b))).color(VERDE).strong());
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // --- Disco ---
+            match &mut self.disco {
+                EstadoDisco::Inactivo | EstadoDisco::Hecho(_) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Espacio en disco").strong());
+                        ui.label(
+                            RichText::new("Busca temporales, cachés y la papelera.")
+                                .color(TEXTO_SUAVE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Analizar espacio").clicked() {
+                                let (tx, rx) = channel();
+                                let c = ctx.clone();
+                                thread::spawn(move || {
+                                    let _ = tx.send(limpieza::analizar());
+                                    c.request_repaint();
+                                });
+                                siguiente = Some(EstadoDisco::Analizando(rx));
+                            }
+                            if let EstadoDisco::Hecho(r) = &self.disco {
+                                let mut t = format!("Liberaste {}", mb(r.bytes));
+                                if r.omitidos > 0 {
+                                    t += &format!(
+                                        " · {} archivos recientes o en uso no se tocaron",
+                                        r.omitidos
+                                    );
+                                }
+                                ui.label(RichText::new(t).color(VERDE).strong());
+                            }
+                        });
+                    });
+                }
+                EstadoDisco::Analizando(_) | EstadoDisco::Limpiando(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if matches!(self.disco, EstadoDisco::Analizando(_)) {
+                            "Midiendo cuánto se puede liberar…"
+                        } else {
+                            "Limpiando…"
+                        });
+                    });
+                }
+                EstadoDisco::Lista(cats) => {
+                    ui.label(RichText::new("Espacio en disco").strong());
+                    if cats.is_empty() {
+                        ui.label("No encontré nada que limpiar.");
+                    }
+                    for c in cats.iter_mut() {
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(c.disponible && c.bytes > 0, |ui| {
+                                ui.checkbox(&mut c.marcada, RichText::new(&c.titulo).strong());
+                            });
+                            ui.label(
+                                RichText::new(if c.archivos > 0 {
+                                    format!("{} · {} archivos", mb(c.bytes), c.archivos)
+                                } else {
+                                    mb(c.bytes)
+                                })
+                                .color(if c.bytes > 0 {
+                                    VERDE
+                                } else {
+                                    TEXTO_SUAVE
+                                }),
+                            );
+                            let color = if c.disponible { TEXTO_SUAVE } else { AMBAR };
+                            ui.label(RichText::new(&c.detalle).color(color).size(13.5));
+                        });
+                    }
+                    ui.add_space(8.0);
+                    let total: u64 = cats.iter().filter(|c| c.marcada).map(|c| c.bytes).sum();
+                    ui.horizontal(|ui| {
+                        let ok = ui
+                            .add_enabled_ui(total > 0, |ui| boton_principal(ui, "Limpiar"))
+                            .inner;
+                        if ok.clicked() {
+                            let lista = cats.clone();
+                            let (tx, rx) = channel();
+                            let c = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(limpieza::limpiar(&lista));
+                                c.request_repaint();
+                            });
+                            siguiente = Some(EstadoDisco::Limpiando(rx));
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            siguiente = Some(EstadoDisco::Inactivo);
+                        }
+                        ui.label(
+                            RichText::new(format!("Liberarás aprox. {}", mb(total)))
+                                .color(TEXTO_SUAVE),
+                        );
+                    });
+                    if !self.admin && cats.iter().any(|c| !c.disponible) {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Algunas carpetas de Windows necesitan permisos de administrador.")
+                                    .color(AMBAR),
+                            );
+                            if ui.button("Abrir como administrador").clicked()
+                                && limpieza::reabrir_como_admin()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        if let Some(s) = siguiente {
+            self.disco = s;
         }
     }
 
@@ -295,6 +481,8 @@ impl eframe::App for App {
 
                     ui.add_space(14.0);
                     self.panel_juego(ui);
+                    ui.add_space(14.0);
+                    self.panel_limpieza(ui);
                     ui.add_space(14.0);
 
                     // --- Discos ---

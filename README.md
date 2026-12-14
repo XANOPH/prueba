@@ -11,7 +11,10 @@ próximos pasos, activar un **modo juego** con un plan automático de qué cerra
       programas en segundo plano, plan de energía Alto rendimiento, Modo de juego
       de Windows). Nada se aplica sin confirmar y todo se puede restaurar.
       Nunca toca procesos de Windows, drivers de AMD, antivirus ni lanzadores de juegos.
-- [ ] Paso 3 – Limpieza de memoria y espacio.
+- [x] **Paso 3 – Limpieza:** liberar RAM de los programas abiertos (sin cerrarlos) y
+      borrar temporales, informes de errores, papelera y, si se pide, miniaturas y
+      caché de sombreadores. Muestra cuánto se liberará antes de borrar y deja los
+      archivos recientes o en uso. Las carpetas de Windows piden abrir como administrador.
 - [ ] Paso 4 – Revisión básica de drivers.
 
 ## Compilar
