@@ -249,6 +249,29 @@ fn interpretar(v: &Value) -> Informe {
     }
 }
 
+/// Abre un enlace en el navegador predeterminado.
+pub fn abrir_url(url: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let url = HSTRING::from(url);
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &url,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 /// Abre Windows Update en Configuración.
 pub fn abrir_windows_update() {
     let _ = Command::new("explorer")

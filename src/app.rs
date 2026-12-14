@@ -238,7 +238,7 @@ impl App {
                                 "Buscar driver"
                             };
                             if ui.button(t).clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(url));
+                                drivers::abrir_url(url);
                             }
                         }
                     });
