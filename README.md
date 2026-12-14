@@ -5,9 +5,12 @@ próximos pasos, activar un **modo juego** con un plan automático de qué cerra
 
 ## Estado
 
-- [x] **Paso 1 – Monitoreo:** CPU (total y por núcleo), RAM, GPU (uso y VRAM,
-      probado para AMD) y disco en tiempo real, más los programas que más consumen.
-- [ ] Paso 2 – Modo juego con plan automático y botón de restaurar.
+- [x] **Paso 1 – Monitoreo:** CPU, RAM, GPU (uso y VRAM, pensado para AMD) y
+      todos los discos en tiempo real, más los programas que más consumen.
+- [x] **Paso 2 – Modo juego:** analiza lo abierto y propone un plan (cerrar
+      programas en segundo plano, plan de energía Alto rendimiento, Modo de juego
+      de Windows). Nada se aplica sin confirmar y todo se puede restaurar.
+      Nunca toca procesos de Windows, drivers de AMD, antivirus ni lanzadores de juegos.
 - [ ] Paso 3 – Limpieza de memoria y espacio.
 - [ ] Paso 4 – Revisión básica de drivers.
 

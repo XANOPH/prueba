@@ -28,6 +28,7 @@ pub struct MemStats {
 #[derive(Clone, Default)]
 pub struct DiscoStats {
     pub nombre: String,
+    pub etiqueta: String,
     pub usado: u64,
     pub total: u64,
 }
@@ -110,11 +111,15 @@ pub fn iniciar(repintar: impl Fn() + Send + 'static) -> Compartido {
                         .to_string_lossy()
                         .trim_end_matches('\\')
                         .to_string(),
+                    etiqueta: d.name().to_string_lossy().to_string(),
                     usado: d.total_space().saturating_sub(d.available_space()),
                     total: d.total_space(),
                 })
                 .filter(|d| d.total > 0)
-                .collect();
+                .collect::<Vec<_>>();
+            let mut discos_v = discos_v;
+            discos_v.sort_by(|a, b| a.nombre.cmp(&b.nombre));
+            discos_v.dedup_by(|a, b| a.nombre == b.nombre);
 
             // Agrupamos por nombre: navegadores y juegos abren muchos procesos.
             let mut agrupados: Vec<ProcesoInfo> = Vec::new();

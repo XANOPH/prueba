@@ -4,12 +4,13 @@
 mod app;
 mod gpu;
 mod metrics;
+mod modo_juego;
 
 fn main() -> eframe::Result<()> {
     let opciones = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Optimizador")
-            .with_inner_size([980.0, 680.0])
+            .with_inner_size([1000.0, 760.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
