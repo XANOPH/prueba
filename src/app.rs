@@ -6,6 +6,7 @@ use std::thread;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle, Vec2};
 
+use crate::drivers::{self, Estado, Informe};
 use crate::limpieza::{self, Categoria, Resultado};
 use crate::metrics::{self, Compartido, Snapshot};
 use crate::modo_juego::{self, Plan, Restaurar};
@@ -49,6 +50,8 @@ pub struct App {
     ram_rx: Option<Receiver<u64>>,
     ram_liberada: Option<u64>,
     admin: bool,
+    drivers_rx: Option<Receiver<Informe>>,
+    drivers: Option<Informe>,
 }
 
 impl App {
@@ -83,6 +86,8 @@ impl App {
             ram_rx: None,
             ram_liberada: None,
             admin: limpieza::es_admin(),
+            drivers_rx: None,
+            drivers: None,
         }
     }
 
@@ -120,12 +125,137 @@ impl App {
             self.disco = n;
         }
 
+        if let Some(rx) = &self.drivers_rx {
+            if let Ok(i) = rx.try_recv() {
+                self.drivers = Some(i);
+                self.drivers_rx = None;
+            }
+        }
+
         if let Some(rx) = &self.ram_rx {
             if let Ok(b) = rx.try_recv() {
                 self.ram_liberada = Some(b);
                 self.ram_rx = None;
             }
         }
+    }
+
+    fn panel_drivers(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        caja(ui, |ui| {
+            ui.horizontal(|ui| {
+                titulo(ui, "Drivers");
+                ui.label(
+                    RichText::new("Tarjeta gráfica, chipset, red, audio y dispositivos con error.")
+                        .color(TEXTO_SUAVE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.drivers_rx.is_some() {
+                        ui.spinner();
+                    } else {
+                        let t = if self.drivers.is_some() {
+                            "Revisar de nuevo"
+                        } else {
+                            "Revisar drivers"
+                        };
+                        if ui.button(t).clicked() {
+                            let (tx, rx) = channel();
+                            let c = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(drivers::revisar());
+                                c.request_repaint();
+                            });
+                            self.drivers_rx = Some(rx);
+                        }
+                    }
+                });
+            });
+
+            let Some(inf) = &self.drivers else { return };
+            ui.add_space(8.0);
+            if let Some(e) = &inf.error {
+                ui.label(RichText::new(e).color(AMBAR));
+                return;
+            }
+            let errores = inf
+                .drivers
+                .iter()
+                .filter(|d| matches!(d.estado, Estado::Error(_)))
+                .count();
+            let antiguos = inf
+                .drivers
+                .iter()
+                .filter(|d| d.estado == Estado::Antiguo)
+                .count();
+            let (resumen, color) = match (errores, antiguos) {
+                (0, 0) => ("Todo al día y sin errores.".to_string(), VERDE),
+                (0, a) => (
+                    format!("{a} driver(s) con más de un año (la gráfica, más de 6 meses)."),
+                    AMBAR,
+                ),
+                (e, _) => (format!("{e} dispositivo(s) con problemas."), ROJO),
+            };
+            ui.label(RichText::new(resumen).color(color).strong());
+            if !inf.placa.is_empty() {
+                ui.label(RichText::new(format!("Placa madre: {}", inf.placa)).color(TEXTO_SUAVE));
+            }
+            ui.add_space(6.0);
+
+            for d in &inf.drivers {
+                let (color, estado) = match &d.estado {
+                    Estado::AlDia => (VERDE, "Al día".to_string()),
+                    Estado::Antiguo => (AMBAR, "Antiguo, conviene actualizar".to_string()),
+                    Estado::Error(e) => (ROJO, e.clone()),
+                };
+                ui.horizontal(|ui| {
+                    punto(ui, color);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(380.0, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(380.0);
+                            ui.add(egui::Label::new(RichText::new(&d.nombre).strong()).truncate());
+                            ui.label(
+                                RichText::new(format!("{} · {}", d.categoria, estado))
+                                    .color(color)
+                                    .size(13.5),
+                            );
+                        },
+                    );
+                    let mut info = String::new();
+                    if !d.version.is_empty() {
+                        info = format!("v{}", d.version);
+                    }
+                    if !d.fecha.is_empty() {
+                        info += &format!("  ·  {}", d.fecha);
+                    }
+                    ui.label(RichText::new(info).color(TEXTO_SUAVE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let (false, Some(url)) = (d.estado == Estado::AlDia, &d.enlace) {
+                            let t = if url.contains("amd.com") {
+                                "Descargar de AMD"
+                            } else {
+                                "Buscar driver"
+                            };
+                            if ui.button(t).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Wi-Fi, audio y otros genéricos también se actualizan desde Windows Update.")
+                        .color(TEXTO_SUAVE),
+                );
+                if ui.button("Abrir Windows Update").clicked() {
+                    drivers::abrir_windows_update();
+                }
+            });
+        });
     }
 
     fn panel_limpieza(&mut self, ui: &mut egui::Ui) {
@@ -375,7 +505,7 @@ impl App {
             EstadoJuego::Activo(r) => {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("● Modo juego activo").size(19.0).strong().color(VERDE));
+                        ui.label(RichText::new("Modo juego activo").size(19.0).strong().color(VERDE));
                         let mut resumen = format!("Liberaste aprox. {} de RAM", mb(r.memoria_liberada));
                         if !r.cerrados.is_empty() {
                             resumen += &format!(" · cerrados: {}", r.cerrados.join(", "));
@@ -484,6 +614,8 @@ impl eframe::App for App {
                     ui.add_space(14.0);
                     self.panel_limpieza(ui);
                     ui.add_space(14.0);
+                    self.panel_drivers(ui);
+                    ui.add_space(14.0);
 
                     // --- Discos ---
                     caja(ui, |ui| {
@@ -566,6 +698,11 @@ impl eframe::App for App {
 }
 
 // ---------- Componentes ----------
+
+fn punto(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 5.0, color);
+}
 
 fn titulo(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).size(18.0).strong());

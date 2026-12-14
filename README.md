@@ -15,7 +15,9 @@ próximos pasos, activar un **modo juego** con un plan automático de qué cerra
       borrar temporales, informes de errores, papelera y, si se pide, miniaturas y
       caché de sombreadores. Muestra cuánto se liberará antes de borrar y deja los
       archivos recientes o en uso. Las carpetas de Windows piden abrir como administrador.
-- [ ] Paso 4 – Revisión básica de drivers.
+- [x] **Paso 4 – Drivers:** revisa tarjeta gráfica, chipset AMD, red y audio,
+      y cualquier dispositivo con error. Marca como antiguos los de más de un año
+      (la gráfica, más de 6 meses) y enlaza a la descarga de AMD o al soporte de la placa.
 
 ## Compilar
 
