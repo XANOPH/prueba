@@ -1,7 +1,8 @@
 //! Interfaz: tarjetas grandes con lo esencial, discos, modo juego y procesos.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle, Vec2};
@@ -10,6 +11,7 @@ use crate::drivers::{self, Estado, Informe};
 use crate::limpieza::{self, Categoria, Resultado};
 use crate::metrics::{self, Compartido, Snapshot};
 use crate::modo_juego::{self, Plan, Restaurar};
+use crate::sistema;
 
 const HISTORIAL: usize = 60;
 
@@ -29,6 +31,7 @@ enum EstadoJuego {
     Plan(Plan),
     Aplicando(Receiver<Restaurar>),
     Activo(Restaurar),
+    Restaurando(Receiver<Vec<String>>),
 }
 
 enum EstadoDisco {
@@ -37,6 +40,29 @@ enum EstadoDisco {
     Lista(Vec<Categoria>),
     Limpiando(Receiver<Resultado>),
     Hecho(Resultado),
+}
+
+/// Ejecuta una tarea lenta sin congelar la ventana.
+fn en_hilo<T: Send + 'static>(
+    ctx: &egui::Context,
+    tarea: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = tx.send(tarea());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Resultado de una tarea: `None` si sigue en marcha, `Some(None)` si falló.
+fn terminada<T>(rx: &Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(v) => Some(Some(v)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(None),
+    }
 }
 
 pub struct App {
@@ -52,6 +78,10 @@ pub struct App {
     admin: bool,
     drivers_rx: Option<Receiver<Informe>>,
     drivers: Option<Informe>,
+    /// Avisos de la última restauración o de un enlace que no se pudo abrir.
+    avisos_juego: Vec<String>,
+    enlace_fallido: Option<String>,
+    ordenar_por_cpu: bool,
 }
 
 impl App {
@@ -61,6 +91,8 @@ impl App {
         v.window_fill = FONDO;
         v.override_text_color = Some(TEXTO);
         v.faint_bg_color = Color32::from_rgb(36, 40, 51);
+        v.selection.bg_fill = PISTA;
+        v.selection.stroke.color = TEXTO;
         cc.egui_ctx.set_visuals(v);
 
         let mut estilo = (*cc.egui_ctx.global_style()).clone();
@@ -81,13 +113,17 @@ impl App {
             hist_ram: VecDeque::new(),
             hist_gpu: VecDeque::new(),
             ultima_muestra: 0,
-            juego: EstadoJuego::Inactivo,
+            // Si la app se cerró con el modo juego activo, se puede restaurar ahora.
+            juego: modo_juego::pendiente().map_or(EstadoJuego::Inactivo, EstadoJuego::Activo),
             disco: EstadoDisco::Inactivo,
             ram_rx: None,
             ram_liberada: None,
-            admin: limpieza::es_admin(),
+            admin: sistema::es_admin(),
             drivers_rx: None,
             drivers: None,
+            avisos_juego: Vec::new(),
+            enlace_fallido: None,
+            ordenar_por_cpu: false,
         }
     }
 
@@ -105,38 +141,40 @@ impl App {
         }
     }
 
-    /// Revisa si terminó alguna tarea de fondo del modo juego.
-    fn avanzar_juego(&mut self) {
-        let nuevo = match &self.juego {
-            EstadoJuego::Analizando(rx) => rx.try_recv().ok().map(EstadoJuego::Plan),
-            EstadoJuego::Aplicando(rx) => rx.try_recv().ok().map(EstadoJuego::Activo),
+    /// Revisa si terminó alguna tarea de fondo.
+    fn avanzar_tareas(&mut self) {
+        let juego = match &self.juego {
+            EstadoJuego::Analizando(rx) => terminada(rx).map(|r| r.map(EstadoJuego::Plan)),
+            // Si aplicar falla a medias, lo ya hecho quedó guardado en disco.
+            EstadoJuego::Aplicando(rx) => {
+                terminada(rx).map(|r| r.or_else(modo_juego::pendiente).map(EstadoJuego::Activo))
+            }
+            EstadoJuego::Restaurando(rx) => terminada(rx).map(|r| {
+                self.avisos_juego = r.unwrap_or_default();
+                None
+            }),
             _ => None,
         };
-        if let Some(n) = nuevo {
-            self.juego = n;
+        if let Some(n) = juego {
+            self.juego = n.unwrap_or(EstadoJuego::Inactivo);
         }
 
-        let nuevo = match &self.disco {
-            EstadoDisco::Analizando(rx) => rx.try_recv().ok().map(EstadoDisco::Lista),
-            EstadoDisco::Limpiando(rx) => rx.try_recv().ok().map(EstadoDisco::Hecho),
+        let disco = match &self.disco {
+            EstadoDisco::Analizando(rx) => terminada(rx).map(|r| r.map(EstadoDisco::Lista)),
+            EstadoDisco::Limpiando(rx) => terminada(rx).map(|r| r.map(EstadoDisco::Hecho)),
             _ => None,
         };
-        if let Some(n) = nuevo {
-            self.disco = n;
+        if let Some(n) = disco {
+            self.disco = n.unwrap_or(EstadoDisco::Inactivo);
         }
 
-        if let Some(rx) = &self.drivers_rx {
-            if let Ok(i) = rx.try_recv() {
-                self.drivers = Some(i);
-                self.drivers_rx = None;
-            }
+        if let Some(r) = self.drivers_rx.as_ref().and_then(terminada) {
+            self.drivers = r;
+            self.drivers_rx = None;
         }
-
-        if let Some(rx) = &self.ram_rx {
-            if let Ok(b) = rx.try_recv() {
-                self.ram_liberada = Some(b);
-                self.ram_rx = None;
-            }
+        if let Some(r) = self.ram_rx.as_ref().and_then(terminada) {
+            self.ram_liberada = r;
+            self.ram_rx = None;
         }
     }
 
@@ -159,12 +197,7 @@ impl App {
                             "Revisar drivers"
                         };
                         if ui.button(t).clicked() {
-                            let (tx, rx) = channel();
-                            let c = ctx.clone();
-                            thread::spawn(move || {
-                                let _ = tx.send(drivers::revisar());
-                                c.request_repaint();
-                            });
+                            let rx = en_hilo(&ctx, drivers::revisar);
                             self.drivers_rx = Some(rx);
                         }
                     }
@@ -182,18 +215,17 @@ impl App {
                 .iter()
                 .filter(|d| matches!(d.estado, Estado::Error(_)))
                 .count();
-            let antiguos = inf
+            let avisos = inf
                 .drivers
                 .iter()
-                .filter(|d| d.estado == Estado::Antiguo)
+                .filter(|d| matches!(d.estado, Estado::Aviso(_)))
                 .count();
-            let (resumen, color) = match (errores, antiguos) {
-                (0, 0) => ("Todo al día y sin errores.".to_string(), VERDE),
-                (0, a) => (
-                    format!("{a} driver(s) con más de un año (la gráfica, más de 6 meses)."),
-                    AMBAR,
-                ),
-                (e, _) => (format!("{e} dispositivo(s) con problemas."), ROJO),
+            let (resumen, color) = match (errores, avisos) {
+                (0, 0) => ("Sin errores ni drivers antiguos.".to_string(), VERDE),
+                (0, 1) => ("Sin errores. Hay 1 para revisar.".to_string(), AMBAR),
+                (0, a) => (format!("Sin errores. Hay {a} para revisar."), AMBAR),
+                (1, _) => ("1 dispositivo con problemas.".to_string(), ROJO),
+                (e, _) => (format!("{e} dispositivos con problemas."), ROJO),
             };
             ui.label(RichText::new(resumen).color(color).strong());
             if !inf.placa.is_empty() {
@@ -201,19 +233,21 @@ impl App {
             }
             ui.add_space(6.0);
 
+            let mut abrir: Option<String> = None;
             for d in &inf.drivers {
                 let (color, estado) = match &d.estado {
-                    Estado::AlDia => (VERDE, "Al día".to_string()),
-                    Estado::Antiguo => (AMBAR, "Antiguo, conviene actualizar".to_string()),
-                    Estado::Error(e) => (ROJO, e.clone()),
+                    Estado::Bien(t) => (VERDE, t),
+                    Estado::Aviso(t) => (AMBAR, t),
+                    Estado::Error(t) => (ROJO, t),
                 };
+                let ancho_nombre = (ui.available_width() * 0.42).min(400.0);
                 ui.horizontal(|ui| {
                     punto(ui, color);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(380.0, 40.0),
+                        Vec2::new(ancho_nombre, 40.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.set_min_width(380.0);
+                            ui.set_min_width(ancho_nombre);
                             ui.add(egui::Label::new(RichText::new(&d.nombre).strong()).truncate());
                             ui.label(
                                 RichText::new(format!("{} · {}", d.categoria, estado))
@@ -222,23 +256,21 @@ impl App {
                             );
                         },
                     );
-                    let mut info = String::new();
-                    if !d.version.is_empty() {
-                        info = format!("v{}", d.version);
-                    }
-                    if !d.fecha.is_empty() {
-                        info += &format!("  ·  {}", d.fecha);
-                    }
-                    ui.label(RichText::new(info).color(TEXTO_SUAVE));
+                    let info: Vec<&str> = [d.version.as_str(), d.fecha.as_str()]
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    ui.label(RichText::new(info.join("  ·  ")).color(TEXTO_SUAVE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let (false, Some(url)) = (d.estado == Estado::AlDia, &d.enlace) {
+                        if let (false, Some(url)) = (matches!(d.estado, Estado::Bien(_)), &d.enlace)
+                        {
                             let t = if url.contains("amd.com") {
                                 "Descargar de AMD"
                             } else {
                                 "Buscar driver"
                             };
                             if ui.button(t).clicked() {
-                                drivers::abrir_url(url);
+                                abrir = Some(url.clone());
                             }
                         }
                     });
@@ -248,13 +280,23 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Wi-Fi, audio y otros genéricos también se actualizan desde Windows Update.")
+                    RichText::new("Los demás también se actualizan desde Windows Update.")
                         .color(TEXTO_SUAVE),
                 );
                 if ui.button("Abrir Windows Update").clicked() {
-                    drivers::abrir_windows_update();
+                    abrir = Some("ms-settings:windowsupdate".into());
                 }
             });
+            if let Some(url) = abrir {
+                self.enlace_fallido = (!sistema::abrir(&url)).then_some(url);
+            }
+            if let Some(url) = &self.enlace_fallido {
+                ui.label(
+                    RichText::new("Windows no pudo abrir el enlace. Cópialo en tu navegador:")
+                        .color(AMBAR),
+                );
+                ui.add(egui::TextEdit::singleline(&mut url.as_str()).desired_width(f32::INFINITY));
+            }
         });
     }
 
@@ -270,24 +312,24 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Memoria RAM").strong());
                 ui.label(
-                    RichText::new("Pide a los programas que devuelvan la memoria que no usan. No cierra nada.")
+                    RichText::new("Mejor antes de abrir un juego. No cierra nada.")
                         .color(TEXTO_SUAVE),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.ram_rx.is_some() {
                         ui.spinner();
                     } else if ui.button("Liberar RAM").clicked() {
-                        let (tx, rx) = channel();
-                        let c = ctx.clone();
-                        thread::spawn(move || {
-                            let _ = tx.send(limpieza::liberar_ram());
-                            c.request_repaint();
-                        });
+                        let rx = en_hilo(&ctx, limpieza::liberar_ram);
                         self.ram_rx = Some(rx);
                         self.ram_liberada = None;
                     }
                     if let Some(b) = self.ram_liberada {
-                        ui.label(RichText::new(format!("Liberados {}", mb(b))).color(VERDE).strong());
+                        let (t, color) = if b >= 1024 * 1024 {
+                            (format!("Liberados {}", mb(b)), VERDE)
+                        } else {
+                            ("No había memoria que liberar".to_string(), TEXTO_SUAVE)
+                        };
+                        ui.label(RichText::new(t).color(color).strong());
                     }
                 });
             });
@@ -307,26 +349,24 @@ impl App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Analizar espacio").clicked() {
-                                let (tx, rx) = channel();
-                                let c = ctx.clone();
-                                thread::spawn(move || {
-                                    let _ = tx.send(limpieza::analizar());
-                                    c.request_repaint();
-                                });
+                                let rx = en_hilo(&ctx, limpieza::analizar);
                                 siguiente = Some(EstadoDisco::Analizando(rx));
-                            }
-                            if let EstadoDisco::Hecho(r) = &self.disco {
-                                let mut t = format!("Liberaste {}", mb(r.bytes));
-                                if r.omitidos > 0 {
-                                    t += &format!(
-                                        " · {} archivos recientes o en uso no se tocaron",
-                                        r.omitidos
-                                    );
-                                }
-                                ui.label(RichText::new(t).color(VERDE).strong());
                             }
                         });
                     });
+                    if let EstadoDisco::Hecho(r) = &self.disco {
+                        let mut t = format!("Liberaste {}", mb(r.bytes));
+                        if r.omitidos > 0 {
+                            t += &format!(
+                                " · {} elementos recientes o en uso no se tocaron",
+                                r.omitidos
+                            );
+                        }
+                        ui.label(RichText::new(t).color(VERDE).strong());
+                        for e in &r.errores {
+                            ui.label(RichText::new(e).color(AMBAR));
+                        }
+                    }
                 }
                 EstadoDisco::Analizando(_) | EstadoDisco::Limpiando(_) => {
                     ui.horizontal(|ui| {
@@ -344,7 +384,7 @@ impl App {
                         ui.label("No encontré nada que limpiar.");
                     }
                     for c in cats.iter_mut() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(c.disponible && c.bytes > 0, |ui| {
                                 ui.checkbox(&mut c.marcada, RichText::new(&c.titulo).strong());
                             });
@@ -372,12 +412,7 @@ impl App {
                             .inner;
                         if ok.clicked() {
                             let lista = cats.clone();
-                            let (tx, rx) = channel();
-                            let c = ctx.clone();
-                            thread::spawn(move || {
-                                let _ = tx.send(limpieza::limpiar(&lista));
-                                c.request_repaint();
-                            });
+                            let rx = en_hilo(&ctx, move || limpieza::limpiar(&lista));
                             siguiente = Some(EstadoDisco::Limpiando(rx));
                         }
                         if ui.button("Cancelar").clicked() {
@@ -396,7 +431,7 @@ impl App {
                                     .color(AMBAR),
                             );
                             if ui.button("Abrir como administrador").clicked()
-                                && limpieza::reabrir_como_admin()
+                                && sistema::reabrir_como_admin()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -427,24 +462,26 @@ impl App {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if boton_principal(ui, "Analizar").clicked() {
-                            let (tx, rx) = channel();
-                            let c = ctx.clone();
-                            thread::spawn(move || {
-                                let _ = tx.send(modo_juego::analizar());
-                                c.request_repaint();
-                            });
+                            let rx = en_hilo(&ctx, modo_juego::analizar);
                             siguiente = Some(EstadoJuego::Analizando(rx));
                         }
                     });
                 });
+                for a in &self.avisos_juego {
+                    ui.label(RichText::new(a).color(AMBAR));
+                }
             }
-            EstadoJuego::Analizando(_) | EstadoJuego::Aplicando(_) => {
+            EstadoJuego::Analizando(_)
+            | EstadoJuego::Aplicando(_)
+            | EstadoJuego::Restaurando(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let txt = if matches!(self.juego, EstadoJuego::Analizando(_)) {
-                        "Analizando lo que está abierto…"
-                    } else {
-                        "Aplicando el plan… (los programas tienen unos segundos para cerrarse)"
+                    let txt = match &self.juego {
+                        EstadoJuego::Analizando(_) => "Analizando lo que está abierto…",
+                        EstadoJuego::Restaurando(_) => "Dejando todo como estaba…",
+                        _ => {
+                            "Aplicando el plan… (los programas tienen unos segundos para cerrarse)"
+                        }
                     };
                     ui.label(txt);
                 });
@@ -466,7 +503,7 @@ impl App {
                 );
                 ui.add_space(8.0);
                 for a in plan.acciones.iter_mut() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut a.marcada, RichText::new(&a.titulo).strong());
                         if a.memoria > 0 {
                             ui.label(RichText::new(mb(a.memoria)).color(VERDE));
@@ -482,12 +519,7 @@ impl App {
                         .inner;
                     if ok.clicked() {
                         let p = plan.clone();
-                        let (tx, rx) = channel();
-                        let c = ctx.clone();
-                        thread::spawn(move || {
-                            let _ = tx.send(modo_juego::aplicar(&p));
-                            c.request_repaint();
-                        });
+                        let rx = en_hilo(&ctx, move || modo_juego::aplicar(&p));
                         siguiente = Some(EstadoJuego::Aplicando(rx));
                     }
                     if ui.button("Cancelar").clicked() {
@@ -503,30 +535,48 @@ impl App {
                 });
             }
             EstadoJuego::Activo(r) => {
+                ui.label(
+                    RichText::new("Modo juego activo")
+                        .size(19.0)
+                        .strong()
+                        .color(VERDE),
+                );
+                if !r.cerrados.is_empty() {
+                    let nombres: Vec<&str> = r.cerrados.iter().map(|p| p.nombre.as_str()).collect();
+                    ui.label(
+                        RichText::new(format!(
+                            "Liberaste {} de RAM · cerrados: {}",
+                            mb(r.memoria_liberada),
+                            nombres.join(", ")
+                        ))
+                        .color(TEXTO_SUAVE),
+                    );
+                }
+                ui.label(
+                    RichText::new(
+                        "Puedes cerrar esta ventana mientras juegas y restaurar después.",
+                    )
+                    .color(TEXTO_SUAVE),
+                );
+                for e in &r.errores {
+                    ui.label(RichText::new(e).color(AMBAR));
+                }
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Modo juego activo").size(19.0).strong().color(VERDE));
-                        let mut resumen = format!("Liberaste aprox. {} de RAM", mb(r.memoria_liberada));
-                        if !r.cerrados.is_empty() {
-                            resumen += &format!(" · cerrados: {}", r.cerrados.join(", "));
-                        }
-                        ui.label(RichText::new(resumen).color(TEXTO_SUAVE));
-                        for e in &r.errores {
-                            ui.label(RichText::new(e).color(AMBAR));
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if boton_principal(ui, "Terminar y restaurar").clicked() {
-                            modo_juego::restaurar(r, true);
-                            siguiente = Some(EstadoJuego::Inactivo);
-                        }
-                        if ui.button("Terminar sin reabrir").on_hover_text(
-                            "Restaura el plan de energía pero no vuelve a abrir los programas cerrados",
-                        ).clicked() {
-                            modo_juego::restaurar(r, false);
-                            siguiente = Some(EstadoJuego::Inactivo);
-                        }
-                    });
+                    let todo = boton_principal(ui, "Terminar y restaurar").clicked();
+                    let sin_reabrir = !r.cerrados.is_empty()
+                        && ui
+                            .button("Terminar sin reabrir")
+                            .on_hover_text(
+                                "Devuelve el plan de energía, pero no abre los programas cerrados",
+                            )
+                            .clicked();
+                    if todo || sin_reabrir {
+                        let r = r.clone();
+                        siguiente = Some(EstadoJuego::Restaurando(en_hilo(&ctx, move || {
+                            modo_juego::restaurar(&r, todo)
+                        })));
+                    }
                 });
             }
         });
@@ -544,14 +594,22 @@ impl eframe::App for App {
             self.registrar(&s);
             self.ultima_muestra = s.muestra;
         }
-        self.avanzar_juego();
+        self.avanzar_tareas();
+        let minimizada = ui.input(|i| i.viewport().minimized == Some(true));
+        metrics::MINIMIZADA.store(minimizada, Ordering::Relaxed);
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Optimizador").size(28.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Optimizador").size(28.0).strong());
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .color(TEXTO_SUAVE),
+                        );
+                    });
                     ui.add_space(10.0);
 
                     if let Some(e) = &s.error {
@@ -643,7 +701,7 @@ impl eframe::App for App {
                                 );
                                 ui.vertical(|ui| {
                                     ui.add_space(6.0);
-                                    ui.set_width((ui.available_width() * 0.45).max(160.0));
+                                    ui.set_width((ui.available_width() * 0.38).max(140.0));
                                     barra(ui, p);
                                 });
                                 ui.label(format!(
@@ -663,9 +721,20 @@ impl eframe::App for App {
                     caja(ui, |ui| {
                         ui.horizontal(|ui| {
                             titulo(ui, "Lo que más consume");
-                            ui.label(RichText::new("(agrupado por programa)").color(TEXTO_SUAVE));
+                            ui.label(
+                                RichText::new(
+                                    "(agrupado por programa; pulsa RAM o CPU para ordenar)",
+                                )
+                                .color(TEXTO_SUAVE),
+                            );
                         });
                         ui.add_space(6.0);
+                        let mut procesos: Vec<_> = s.procesos.iter().collect();
+                        if self.ordenar_por_cpu {
+                            procesos.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+                        } else {
+                            procesos.sort_by_key(|p| std::cmp::Reverse(p.memoria));
+                        }
                         egui::Grid::new("procesos")
                             .num_columns(3)
                             .striped(true)
@@ -673,10 +742,10 @@ impl eframe::App for App {
                             .min_col_width(110.0)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Programa").color(TEXTO_SUAVE));
-                                ui.label(RichText::new("RAM").color(TEXTO_SUAVE));
-                                ui.label(RichText::new("CPU").color(TEXTO_SUAVE));
+                                ui.selectable_value(&mut self.ordenar_por_cpu, false, "RAM");
+                                ui.selectable_value(&mut self.ordenar_por_cpu, true, "CPU");
                                 ui.end_row();
-                                for p in s.procesos.iter().take(15) {
+                                for p in procesos.iter().take(15) {
                                     ui.label(&p.nombre);
                                     ui.label(mb(p.memoria));
                                     ui.label(format!("{:.1} %", p.cpu));
@@ -687,13 +756,6 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                 });
         });
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Si se cierra la app en modo juego, al menos se devuelve el plan de energía.
-        if let EstadoJuego::Activo(r) = &self.juego {
-            modo_juego::restaurar(r, false);
-        }
     }
 }
 
@@ -847,7 +909,26 @@ fn nombre_corto(n: &str) -> String {
         .replace("(TM)", "")
         .replace("(R)", "")
         .replace(" Series", "");
-    let n = n.split(" 6-Core").next().unwrap_or(&n);
-    let n = n.split(" Processor").next().unwrap_or(n);
-    n.trim().to_string()
+    n.split_whitespace()
+        .take_while(|p| !p.ends_with("-Core") && *p != "Processor")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::nombre_corto;
+
+    #[test]
+    fn acorta_nombres_de_cpu_y_gpu() {
+        assert_eq!(
+            nombre_corto("AMD Ryzen 5 5600X 6-Core Processor"),
+            "Ryzen 5 5600X"
+        );
+        assert_eq!(
+            nombre_corto("AMD Ryzen 7 5800X3D 8-Core Processor"),
+            "Ryzen 7 5800X3D"
+        );
+        assert_eq!(nombre_corto("AMD Radeon RX 6650 XT"), "Radeon RX 6650 XT");
+    }
 }

@@ -1,15 +1,24 @@
 //! Recolección de métricas del sistema en un hilo de fondo.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sysinfo::{Disks, ProcessesToUpdate, System};
 
 use crate::gpu::{GpuMonitor, GpuStats};
 
 /// Cada cuánto se actualizan los datos.
-pub const INTERVALO: Duration = Duration::from_millis(1000);
+const INTERVALO: Duration = Duration::from_secs(1);
+/// Con la ventana minimizada casi no se mide, para no quitarle recursos al juego.
+const INTERVALO_MINIMIZADA: Duration = Duration::from_secs(10);
+/// El espacio en disco cambia poco; leerlo cada segundo no aporta nada.
+const INTERVALO_DISCOS: Duration = Duration::from_secs(10);
+
+/// Verdadero mientras la ventana está minimizada.
+pub static MINIMIZADA: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Default)]
 pub struct CpuStats {
@@ -35,8 +44,6 @@ pub struct DiscoStats {
 
 #[derive(Clone, Default)]
 pub struct ProcesoInfo {
-    #[allow(dead_code)] // se usará en el modo juego
-    pub pid: u32,
     pub nombre: String,
     pub cpu: f32,
     pub memoria: u64,
@@ -80,12 +87,16 @@ pub fn iniciar(repintar: impl Fn() + Send + 'static) -> Compartido {
         thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
 
         let mut muestra = 0u64;
+        let mut discos_leidos = Instant::now();
         loop {
             muestra += 1;
             sys.refresh_cpu_all();
             sys.refresh_memory();
             sys.refresh_processes(ProcessesToUpdate::All, true);
-            discos.refresh(true);
+            if discos_leidos.elapsed() >= INTERVALO_DISCOS {
+                discos.refresh(true);
+                discos_leidos = Instant::now();
+            }
 
             let cpus = sys.cpus();
             let cpu = CpuStats {
@@ -103,7 +114,7 @@ pub fn iniciar(repintar: impl Fn() + Send + 'static) -> Compartido {
                 total: sys.total_memory(),
             };
 
-            let discos_v = discos
+            let mut discos_v = discos
                 .iter()
                 .map(|d| DiscoStats {
                     nombre: d
@@ -117,40 +128,29 @@ pub fn iniciar(repintar: impl Fn() + Send + 'static) -> Compartido {
                 })
                 .filter(|d| d.total > 0)
                 .collect::<Vec<_>>();
-            let mut discos_v = discos_v;
             discos_v.sort_by(|a, b| a.nombre.cmp(&b.nombre));
             discos_v.dedup_by(|a, b| a.nombre == b.nombre);
 
             // Agrupamos por nombre: navegadores y juegos abren muchos procesos.
-            let mut agrupados: Vec<ProcesoInfo> = Vec::new();
+            let mut grupos: HashMap<String, ProcesoInfo> = HashMap::new();
             for (pid, p) in sys.processes() {
-                let nombre = p.name().to_string_lossy().to_string();
+                let nombre = p.name().to_string_lossy();
                 // En Linux sysinfo también lista hilos; los ignoramos.
                 if nombre.is_empty() || pid.as_u32() == 0 || p.thread_kind().is_some() {
                     continue;
                 }
-                let cpu = p.cpu_usage() / nucleos_logicos;
-                let mem = p.memory();
-                match agrupados
-                    .iter_mut()
-                    .find(|x| x.nombre.eq_ignore_ascii_case(&nombre))
-                {
-                    Some(x) => {
-                        x.cpu += cpu;
-                        x.memoria += mem;
-                    }
-                    None => agrupados.push(ProcesoInfo {
-                        pid: pid.as_u32(),
-                        nombre,
-                        cpu,
-                        memoria: mem,
-                    }),
-                }
+                let g = grupos
+                    .entry(nombre.to_lowercase())
+                    .or_insert_with(|| ProcesoInfo {
+                        nombre: nombre.to_string(),
+                        ..Default::default()
+                    });
+                g.cpu += p.cpu_usage() / nucleos_logicos;
+                g.memoria += p.memory();
             }
-            agrupados.sort_by(|a, b| b.memoria.cmp(&a.memoria));
-            agrupados.truncate(30);
+            let agrupados = grupos.into_values().collect();
 
-            let gpu_stats = gpu.as_mut().and_then(|g| g.leer());
+            let gpu_stats = gpu.as_mut().map(|g| g.leer());
 
             if let Ok(mut s) = salida.lock() {
                 *s = Snapshot {
@@ -165,9 +165,20 @@ pub fn iniciar(repintar: impl Fn() + Send + 'static) -> Compartido {
                 };
             }
             repintar();
-            thread::sleep(INTERVALO);
+            esperar();
         }
     });
 
     datos
+}
+
+/// Espera hasta la próxima lectura; al restaurar la ventana mide enseguida.
+fn esperar() {
+    let inicio = Instant::now();
+    loop {
+        thread::sleep(INTERVALO);
+        if !MINIMIZADA.load(Ordering::Relaxed) || inicio.elapsed() >= INTERVALO_MINIMIZADA {
+            return;
+        }
+    }
 }
