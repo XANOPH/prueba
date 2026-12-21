@@ -7,6 +7,7 @@ mod gpu;
 mod limpieza;
 mod metrics;
 mod modo_juego;
+mod sistema;
 
 fn main() -> eframe::Result<()> {
     let opciones = eframe::NativeOptions {
